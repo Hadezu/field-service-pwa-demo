@@ -1,0 +1,16 @@
+{
+  "name": "field-service-pwa-demo",
+  "version": "1.0.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "dev": "node server.mjs",
+    "test": "node --test tests/field-kit.test.mjs tests/server.test.mjs",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#142723">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Field Kit</title>
+  <link rel="icon" href="icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="field-kit.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a id="skip" class="skip" href="#app" hidden></a>
+  <div class="layout">
+    <aside class="rail">
+      <header class="brand"><img src="icon-192.png" width="38" height="38" alt=""><span><strong>Field Kit</strong><small id="brand-note"></small></span></header>
+      <nav id="app-nav" hidden></nav>
+      <p class="rail-foot" id="rail-foot"></p>
+    </aside>
+    <section class="workspace">
+      <header class="topbar">
+        <span id="network" class="network" role="status"></span>
+        <div class="tools">
+          <button type="button" id="update" hidden></button>
+          <button type="button" id="install" hidden></button>
+          <div class="language" id="language" hidden></div>
+          <button type="button" id="local-info" hidden></button>
+        </div>
+      </header>
+      <p id="cache-state" class="cache-state" role="status"></p>
+      <p id="save-status" class="save-status" role="status"></p>
+      <div id="recovery" hidden></div>
+      <main id="app" tabindex="-1"><h1>Field Kit</h1><p>Wczytywanie danych… / Loading data…</p></main>
+      <dialog id="settings"></dialog>
+      <noscript>Włącz JavaScript, aby korzystać z Field Kit. Enable JavaScript to use Field Kit.</noscript>
+    </section>
+  </div>
+</body>
+</html>

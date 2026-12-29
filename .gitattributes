@@ -1,0 +1,7 @@
+public/samples/field-kit/*.js text eol=lf
+public/samples/field-kit/*.html text eol=lf
+public/samples/field-kit/*.css text eol=lf
+public/samples/field-kit/*.webmanifest text eol=lf
+public/samples/field-kit/*.png binary
+docs/views/*.png binary
+docs/workflow.pdf binary
