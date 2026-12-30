@@ -1,5 +1,6 @@
 import { copy } from './copy.js';
-import { acceptanceBlock, applyAction, attemptState, CHECKS, filterJobs, JOBS, MAX_NOTE, reportCsv, reportFor, resetState, SEVERITIES } from './model.js';
+import { acceptanceBlock, applyAction, attemptState, CHECKS, createBackup, filterJobs, JOBS, MAX_BACKUP_BYTES, MAX_NOTE,
+  parseBackup, replaceWithBackup, reportCsv, reportFor, resetState, SEVERITIES } from './model.js';
 import { DRAFT_STAGES, openFieldDrafts, openFieldStore, stageHash as link } from './storage.js';
 
 const byId = id => document.getElementById(id);
@@ -30,6 +31,7 @@ let applyingUpdate = false;
 let installPrompt;
 let conflict;
 let submitting;
+let backupPreview;
 const tabDrafts = openFieldDrafts();
 const drafts = tabDrafts.entries;
 const draftStagesFor = job => DRAFT_STAGES.filter(stage => drafts[link(stage, job)]);
@@ -179,18 +181,19 @@ function feedback(message, error = false) {
   element.dataset.error = String(error);
 }
 
-async function write(change, message = c.saved, onConflict) {
+async function write(change, message = c.saved, onConflict, showStatus = feedback) {
   if (saving || !store) return false;
   saving = true;
   refreshChrome();
-  feedback(c.saving);
+  showStatus(c.saving);
   try {
     state = await store.update(change);
-    feedback(message);
+    if (message) showStatus(message);
     return true;
   } catch (error) {
     if (error?.message === 'conflict') onConflict?.();
-    feedback(['checks', 'issues', 'closed', 'note', 'invalid', 'conflict'].includes(error?.message) ? c[error.message] : c.storage, true);
+    const knownError = ['checks', 'issues', 'closed', 'note', 'invalid', 'conflict', 'backupConflict', 'backupInvalid', 'backupNote'].includes(error?.message);
+    showStatus(knownError ? c[error.message] : c.storage, true);
     return false;
   } finally {
     saving = false;
@@ -347,6 +350,15 @@ app.addEventListener('submit', async event => {
   if (unchangedView) (app.querySelector('form[data-item="' + item + '"] button') ?? app.querySelector('h1')).focus();
 });
 
+function downloadFile(contents, type, filename) {
+  const url = URL.createObjectURL(new Blob([contents], {type}));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
 app.addEventListener('click', event => {
   const format = event.target.closest('button[data-export]')?.dataset.export;
   if (!format) return;
@@ -354,15 +366,8 @@ app.addEventListener('click', event => {
     const report = reportFor(state, app.dataset.job, locale);
     if (format === 'print') return window.print();
     const csv = format === 'csv';
-    const file = new Blob([csv ? '\uFEFF' + reportCsv(report) : JSON.stringify(report, null, 2)], {
-      type: csv ? 'text/csv;charset=utf-8' : 'application/json',
-    });
-    const url = URL.createObjectURL(file);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = report.jobId + '-demo.' + format;
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    downloadFile(csv ? '\uFEFF' + reportCsv(report) : JSON.stringify(report, null, 2),
+      csv ? 'text/csv;charset=utf-8' : 'application/json', report.jobId + '-demo.' + format);
   } catch {
     feedback(c.notAccepted, true);
   }
@@ -377,6 +382,7 @@ function refreshChrome() {
   }
   byId('update').hidden = !registration?.waiting;
   byId('update').disabled = saving || draftAtRisk();
+  byId('local-info').disabled = saving;
   const cacheState = byId('cache-state');
   const cacheMessage = registration?.waiting ? c.updateReady :
     appVersion ? c.cacheReady + appVersion : offlineFailed ? c.cacheFailed : c.cacheWait;
@@ -472,18 +478,159 @@ byId('language').addEventListener('click', event => {
   if (anchor) anchor.hash = location.hash;
 });
 
+function reviewDraftLinks() {
+  return JOBS.flatMap(({id}) => draftStagesFor(id).map(stage =>
+    '<li><a href="' + link(stage, id) + '" data-close>' + id + ' · ' + c.draftReview[stage] + '</a></li>')).join('');
+}
+
 byId('local-info').addEventListener('click', () => {
-  settings.innerHTML = '<div class="dialog-body"><h2 id="local-title">' + c.settingsTitle + '</h2><p>' + c.settingsBody +
-    '</p><p>' + c.resetIntro + '</p><form><label class="confirm"><input type="checkbox" required>' + c.resetCheck +
-    '</label><div class="dialog-actions"><button type="button" data-close>' + c.close + '</button><button type="submit">' + c.reset +
-    '</button></div><p role="status" id="reset-status"></p></form></div>';
+  if (saving || settings.open) return;
+  rememberVisibleDraft();
+  backupPreview = undefined;
+  const review = reviewDraftLinks();
+  settings.innerHTML = `<div class="dialog-body">
+    <header class="dialog-heading"><h2 id="local-title">${c.settingsTitle}</h2><button type="button" data-close>${c.close}</button></header>
+    <p>${c.settingsBody}</p>
+    <section class="settings-section" aria-labelledby="backup-title">
+      <h3 id="backup-title">${c.backupTitle}</h3><p>${c.backupBody}</p>
+      <button type="button" id="backup-download">${c.backupDownload}</button>
+      <form id="restore-form">
+        <label for="backup-file">${c.backupFile}</label>
+        <input id="backup-file" type="file" accept=".json,application/json"${review ? ' disabled aria-describedby="backup-drafts"' : ''}>
+        ${review ? `<p id="backup-drafts">${c.backupDrafts}</p><ul class="draft-links">${review}</ul>` : ''}
+        <fieldset id="restore-preview" hidden disabled>
+          <legend>${c.backupReview}</legend>
+          <table id="backup-jobs"></table>
+          <p>${c.backupWarning}</p>
+          <label class="confirm"><input id="backup-confirm" type="checkbox" required>${c.backupConfirm}</label>
+          <button type="submit" id="backup-restore" disabled>${c.backupRestore}</button>
+        </fieldset>
+      </form>
+      <p class="save-status" id="backup-status" role="status"></p>
+    </section>
+    <details class="settings-section"><summary>${c.resetTitle}</summary><p>${c.resetIntro}</p>
+      <form id="reset-form"><label class="confirm"><input type="checkbox" required>${c.resetCheck}</label>
+        <div class="dialog-actions"><button type="submit">${c.reset}</button></div>
+        <p role="status" id="reset-status"></p>
+      </form>
+    </details>
+  </div>`;
   settings.setAttribute('aria-labelledby', 'local-title');
   settings.showModal();
   settings.querySelector('[data-close]').focus();
 });
-settings.addEventListener('click', event => { if (event.target.closest('[data-close]')) settings.close(); });
+
+function backupStatus(message, error = false) {
+  const status = byId('backup-status');
+  status.textContent = message;
+  status.dataset.error = String(error);
+}
+
+function clearBackupPreview() {
+  backupPreview = undefined;
+  byId('restore-preview').hidden = true;
+  byId('restore-preview').disabled = true;
+  byId('backup-confirm').checked = false;
+  byId('backup-restore').disabled = true;
+  byId('backup-jobs').replaceChildren();
+}
+
+function jobPreview(job) {
+  return badge(attemptState(job)) + (job.acceptedAt ?
+    '<time datetime="' + esc(job.acceptedAt) + '">' + esc(datetime.format(new Date(job.acceptedAt))) + '</time>' : '');
+}
+
+async function previewBackup(input) {
+  clearBackupPreview();
+  backupStatus('');
+  const file = input.files[0];
+  if (!file) return;
+  const stillSelected = () => settings.open && input.isConnected && input.files[0] === file;
+  const reject = message => {
+    if (!stillSelected()) return;
+    input.value = '';
+    backupStatus(message, true);
+  };
+  if (file.size > MAX_BACKUP_BYTES) return reject(c.backupTooLarge);
+  backupStatus(c.backupLoading);
+  let backup;
+  try {
+    backup = parseBackup(new TextDecoder('utf-8', {fatal: true}).decode(await file.arrayBuffer()));
+  } catch (error) {
+    const knownError = ['backupTooLarge', 'backupNote'].includes(error?.message);
+    return reject(knownError ? c[error.message] : c.backupInvalid);
+  }
+  if (!stillSelected()) return;
+  let current;
+  try {
+    current = await store.load();
+  } catch {
+    return reject(c.storageRead);
+  }
+  if (!stillSelected()) return;
+  backupPreview = {backup, current};
+  byId('backup-jobs').innerHTML = `<thead><tr><th scope="col">${c.backupJob}</th><th scope="col">${c.backupCurrent}</th>
+    <th scope="col">${c.backupIncoming}</th></tr></thead><tbody>${JOBS.map(({id}) =>
+      `<tr><th scope="row">${id}</th><td>${jobPreview(current.jobs[id])}</td><td>${jobPreview(backup.jobs[id])}</td></tr>`).join('')}</tbody>`;
+  byId('restore-preview').hidden = false;
+  byId('restore-preview').disabled = false;
+  backupStatus(c.backupReady);
+}
+
+settings.addEventListener('change', event => {
+  if (event.target.id === 'backup-file' && !saving) void previewBackup(event.target);
+  if (event.target.id === 'backup-confirm') byId('backup-restore').disabled = !event.target.checked;
+});
+
+settings.addEventListener('click', async event => {
+  const close = event.target.closest('[data-close]');
+  if (close && !saving) {
+    settings.close();
+    if (close.hash === location.hash) app.querySelector('h1').focus();
+    return;
+  }
+  if (event.target.id !== 'backup-download' || saving) return;
+  const button = event.target;
+  button.disabled = true;
+  try {
+    const current = await store.load();
+    if (!settings.open || !button.isConnected) return;
+    downloadFile(createBackup(current), 'application/json', 'field-kit-demo-backup.json');
+    backupStatus(c.backupDownloaded);
+  } catch (error) {
+    if (settings.open && button.isConnected) backupStatus(error?.message === 'backupNote' ? c.backupNote : c.storageRead, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+settings.addEventListener('cancel', event => { if (saving) event.preventDefault(); });
+settings.addEventListener('close', () => { backupPreview = undefined; });
 settings.addEventListener('submit', async event => {
   event.preventDefault();
+  if (!settings.open || saving) return;
+  if (event.target.id === 'restore-form') {
+    if (!backupPreview || !byId('backup-confirm').checked) return;
+    if (Object.keys(drafts).length) return backupStatus(c.backupDrafts, true);
+    const {backup, current} = backupPreview;
+    const input = byId('backup-file');
+    clearBackupPreview();
+    input.disabled = true;
+    input.value = '';
+    const restored = await write(latest => replaceWithBackup(latest, backup, current), '', undefined, backupStatus);
+    input.disabled = false;
+    if (!restored) {
+      input.focus();
+      return;
+    }
+    backupStatus('');
+    conflict = undefined;
+    settings.close();
+    renderView();
+    feedback(c.backupRestored);
+    return;
+  }
+  if (event.target.id !== 'reset-form') return;
   if (await write(resetState, c.resetDone)) {
     conflict = undefined;
     for (const path of Object.keys(drafts)) delete drafts[path];

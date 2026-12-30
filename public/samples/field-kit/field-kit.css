@@ -128,7 +128,22 @@ label small { font-size: .76rem; font-weight: 400; }
 dialog { padding: 0; width: min(94vw, 540px); color: inherit; border: 1px solid var(--line); border-radius: .48rem; background: var(--white); }
 dialog::backdrop { background: rgb(16 35 28 / .7); }
 .dialog-body { padding: 1.25rem; }
-.confirm { display: flex; flex-wrap: wrap; align-items: center; min-height: 44px; }
+.dialog-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem; }
+.settings-section { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: .9rem; }
+.settings-section h3 { margin: 0; font-size: 1.04rem; }
+.settings-section summary { cursor: pointer; font-weight: 680; }
+#restore-form { margin-top: .9rem; }
+#backup-file { margin-top: .3rem; }
+.draft-links { margin-block: .4rem; padding-inline-start: 1.1rem; }
+#restore-preview { min-inline-size: 0; margin: .85rem 0 0; padding: .7rem; border: 1px solid var(--line); border-radius: .35rem; }
+#restore-preview legend { padding-inline: .25rem; font-weight: 680; }
+#backup-jobs { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: left; font-size: .79rem; }
+#backup-jobs :is(td, th) { padding: .3rem .2rem; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
+#backup-jobs :is(td, th):first-child { width: 26%; }
+#backup-jobs .badge { display: inline-block; padding-inline: .25rem; font-size: .73rem; white-space: normal; }
+#backup-jobs time { display: block; color: var(--muted); }
+.confirm { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: .45rem; min-height: 44px; margin-bottom: .4rem; }
+.confirm input { margin-top: .24rem; }
 .dialog-actions { margin-top: .65rem; }
 @media (max-width: 925px) {
   .layout { grid-template-columns: 170px minmax(0,1fr); }

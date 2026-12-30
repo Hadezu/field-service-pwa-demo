@@ -1,4 +1,5 @@
 export const MAX_NOTE = 240;
+export const MAX_BACKUP_BYTES = 32 * 1024;
 export const CHECKS = [
   {id: 'seal', en: 'Check the housing and seal', pl: 'Sprawdź obudowę i uszczelnienie'},
   {id: 'power', en: 'Confirm the device label', pl: 'Potwierdź oznaczenie urządzenia'},
@@ -58,6 +59,65 @@ export function validateState(state) {
       !hasKeys(state.jobs, JOBS.map(job => job.id)) ||
       !Object.values(state.jobs).every(isValidJob)) throw new Error('storage');
   return state;
+}
+
+const backupFormat = 'field-kit-demo-backup';
+
+function assertBackupNotes(jobs) {
+  for (const {checks, issues} of Object.values(jobs)) {
+    // The single-line inputs remove line breaks and the HTML parser replaces NUL.
+    const records = [...Object.values(checks), ...Object.values(issues)];
+    if (records.some(({note}) => /[\u0000\r\n]/u.test(note))) throw new Error('backupNote');
+  }
+}
+
+export function createBackup(state) {
+  validateState(state);
+  assertBackupNotes(state.jobs);
+  const jobs = Object.fromEntries(JOBS.map(({id}) => {
+    const {checks, issues, acceptedAt} = state.jobs[id];
+    return [id, {checks, issues, acceptedAt}];
+  }));
+  return JSON.stringify({format: backupFormat, schemaVersion: 1, demo: true, jobs}, null, 2);
+}
+
+function stateFromBackup(backup, revisionFor) {
+  if (!hasKeys(backup, ['format', 'schemaVersion', 'demo', 'jobs']) ||
+      backup.format !== backupFormat || backup.schemaVersion !== 1 || backup.demo !== true ||
+      !hasKeys(backup.jobs, JOBS.map(job => job.id))) throw new Error('backupInvalid');
+
+  const jobs = Object.fromEntries(JOBS.map(({id}) => {
+    const job = backup.jobs[id];
+    if (!hasKeys(job, ['checks', 'issues', 'acceptedAt'])) throw new Error('backupInvalid');
+    return [id, {...job, revision: revisionFor(id)}];
+  }));
+  if (!Object.values(jobs).every(isValidJob)) throw new Error('backupInvalid');
+  assertBackupNotes(jobs);
+  return {version: 1, jobs};
+}
+
+export function parseBackup(text) {
+  if (text.length > MAX_BACKUP_BYTES || new TextEncoder().encode(text).byteLength > MAX_BACKUP_BYTES) {
+    throw new Error('backupTooLarge');
+  }
+  let backup;
+  try {
+    backup = JSON.parse(text);
+  } catch {
+    throw new Error('backupInvalid');
+  }
+  stateFromBackup(backup, () => 0);
+  return backup;
+}
+
+export function replaceWithBackup(current, backup, previewState) {
+  if (JOBS.some(({id}) => current.jobs[id].revision !== previewState.jobs[id].revision)) {
+    throw new Error('backupConflict');
+  }
+  if (JOBS.some(({id}) => current.jobs[id].revision === Number.MAX_SAFE_INTEGER)) throw new Error('storage');
+  // Every job gets a fresh local revision, including jobs with unchanged data.
+  // Forms and drafts that predate a workspace replacement must be reviewed.
+  return stateFromBackup(backup, id => current.jobs[id].revision + 1);
 }
 
 export function attemptState(job) {
