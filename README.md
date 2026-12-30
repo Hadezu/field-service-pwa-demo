@@ -39,6 +39,8 @@ npm run test:e2e
 
 Node tests cover job rules, export handling and the local static server. Chromium checks the real Service Worker cache, offline IndexedDB writes, reload and browser restart, update behavior, exports, and bilingual layout. When changing a precached file, update the cache version in `public/samples/field-kit/sw.js` in the same commit.
 
-Field Kit is a local engineering reference for one workflow. Changes belong to this browser profile and are stored in IndexedDB. Acceptance locks the local job record. Use synthetic notes, and export a copy before clearing local data. Shared accounts, server synchronization and integration with your existing system can be scoped as part of a tailored project.
+Checklist and issue drafts survive navigation, reload, language switching and app updates in the same tab, including offline. Save to commit a draft to the job. If another tab changes the record, review the latest version before restoring the draft. Handover requires saving or discarding this job’s drafts in the current tab.
+
+Field Kit is a local engineering reference for one workflow. Saved records belong to this browser profile and are stored in IndexedDB. Acceptance locks the local job record. Use synthetic notes, and export a copy before clearing local data. Shared accounts, server synchronization and integration with your existing system can be scoped as part of a tailored project.
 
 Copyright © 2026 Ivan Matiushkin. Original source and material are published for inspection. All rights reserved.

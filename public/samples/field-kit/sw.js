@@ -1,5 +1,5 @@
 // Bump VERSION whenever any precached asset changes.
-const VERSION = '1';
+const VERSION = '2';
 const scope = new URL(self.registration.scope);
 const prefix = 'field-kit:' + scope.pathname + ':v';
 const cacheName = prefix + VERSION;

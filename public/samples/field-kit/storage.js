@@ -1,6 +1,61 @@
-import { createState, validateState } from './model.js';
+import { CHECKS, JOBS, MAX_NOTE, SEVERITIES, createState, validateState } from './model.js';
 
 const KEY = 'field-kit-demo';
+const DRAFT_KEY = 'work-field-kit-drafts-v1';
+export const DRAFT_STAGES = ['checks', 'issues'];
+export const stageHash = (stage, job) => '#' + stage + '/' + job;
+
+const draftFields = {
+  checks: {
+    result: value => ['pass', 'fail'].includes(value),
+    note: value => typeof value === 'string' && value.length <= MAX_NOTE,
+  },
+  issues: {
+    severity: value => SEVERITIES.includes(value),
+    status: value => ['open', 'resolved'].includes(value),
+  },
+};
+
+export function openFieldDrafts() {
+  const entries = {};
+  let persisted = true;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(DRAFT_KEY) ?? '{}');
+    for (const {id} of JOBS) {
+      for (const stage of DRAFT_STAGES) {
+        const path = stageHash(stage, id);
+        const entry = saved?.[path];
+        if (!Number.isSafeInteger(entry?.revision) || entry.revision < 0) continue;
+        const forms = {};
+        for (const {id: item} of CHECKS) {
+          const fields = Object.entries(draftFields[stage]).flatMap(([name, valid]) => {
+            const value = entry.forms?.[item]?.[name];
+            return valid(value) ? [[name, value]] : [];
+          });
+          if (fields.length) forms[item] = Object.fromEntries(fields);
+        }
+        if (Object.keys(forms).length) entries[path] = {revision: entry.revision, forms};
+      }
+    }
+  } catch {
+    persisted = false;
+  }
+  return {
+    entries,
+    get persisted() { return persisted; },
+    persist() {
+      try {
+        if (Object.keys(entries).length) sessionStorage.setItem(DRAFT_KEY, JSON.stringify(entries));
+        else sessionStorage.removeItem(DRAFT_KEY);
+        persisted = true;
+      } catch {
+        persisted = false;
+        // A previous snapshot would misrepresent which edits are still pending.
+        try { sessionStorage.removeItem(DRAFT_KEY); } catch { /* Storage is unavailable. */ }
+      }
+    },
+  };
+}
 
 export function openFieldStore() {
   return new Promise((resolve, reject) => {

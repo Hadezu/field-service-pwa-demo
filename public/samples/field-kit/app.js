@@ -1,6 +1,6 @@
 import { copy } from './copy.js';
 import { acceptanceBlock, applyAction, attemptState, CHECKS, filterJobs, JOBS, MAX_NOTE, reportCsv, reportFor, resetState, SEVERITIES } from './model.js';
-import { openFieldStore } from './storage.js';
+import { DRAFT_STAGES, openFieldDrafts, openFieldStore, stageHash as link } from './storage.js';
 
 const byId = id => document.getElementById(id);
 const app = byId('app');
@@ -14,7 +14,6 @@ const locale = ['en', 'pl'].includes(allowed) ? allowed : navigator.language.sta
 const c = copy[locale];
 const esc = value => String(value).replace(/[&<>"']/g, sign => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[sign]));
 const selected = (value, actual) => value === actual ? ' selected' : '';
-const link = (stage, id) => '#' + stage + '/' + id;
 const getOption = (code, text, value) => '<option value="' + code + '"' + selected(value, code) + '>' + esc(text) + '</option>';
 const datetime = new Intl.DateTimeFormat(locale, {dateStyle: 'medium', timeStyle: 'short'});
 const plural = new Intl.PluralRules(locale);
@@ -29,7 +28,12 @@ let registration;
 let offlineFailed = false;
 let applyingUpdate = false;
 let installPrompt;
-let conflictDraft;
+let conflict;
+let submitting;
+const tabDrafts = openFieldDrafts();
+const drafts = tabDrafts.entries;
+const draftStagesFor = job => DRAFT_STAGES.filter(stage => drafts[link(stage, job)]);
+const draftAtRisk = () => !tabDrafts.persisted && Object.keys(drafts).length > 0;
 
 function route() {
   const [stage, id] = location.hash.slice(1).split('/');
@@ -115,6 +119,9 @@ function renderIssues(fixture, job) {
 
 function renderHandover(fixture, job) {
   const blocked = acceptanceBlock(job);
+  const pending = draftStagesFor(fixture.id);
+  const draftReview = pending.length ? '<div class="notice"><p>' + c.draftBeforeHandover + '</p><ul>' + pending.map(stage =>
+    '<li><a href="' + link(stage, fixture.id) + '">' + c.draftReview[stage] + '</a></li>').join('') + '</ul></div>' : '';
   const rows = CHECKS.map(check => {
     const recorded = job.checks[check.id];
     return '<li><strong>' + check[locale] + '</strong><span>' + (recorded ? c[recorded.result] : c.unmarked) + '</span>' +
@@ -135,8 +142,9 @@ function renderHandover(fixture, job) {
     (job.acceptedAt ? '<p>' + c.acceptedAt + ' <time datetime="' + esc(job.acceptedAt) + '">' + datetime.format(new Date(job.acceptedAt)) +
       '</time></p><div class="exports"><button type="button" class="primary" data-export="csv">' + c.csv + '</button><button type="button" data-export="json">' +
       c.json + '</button><button type="button" data-export="print">' + c.print + '</button></div>' :
-      '<p class="notice">' + (blocked ? c[blocked] : c.notAccepted) + '</p><form data-action="accept"><button class="primary" type="submit"' +
-      (blocked ? ' disabled' : '') + '>' + c.accept + '</button></form>') + '</aside></div>';
+      (blocked || !pending.length ? '<p class="notice">' + (blocked ? c[blocked] : c.notAccepted) + '</p>' : '') + draftReview +
+      '<form data-action="accept"><button class="primary" type="submit"' +
+      (blocked || pending.length ? ' disabled' : '') + '>' + c.accept + '</button></form>') + '</aside></div>';
 }
 
 const renderers = {jobs: renderJobs, brief: renderBrief, checks: renderChecks, issues: renderIssues, handover: renderHandover};
@@ -151,6 +159,13 @@ function renderView(moveFocus = false) {
   app.dataset.job = fixture.id;
   app.dataset.revision = String(job.revision);
   app.innerHTML = renderers[stage](fixture, job);
+  const path = link(stage, fixture.id);
+  const draft = drafts[path];
+  if (draft?.revision === job.revision) fillDrafts(draft.forms);
+  for (const form of app.querySelectorAll('form[data-item]')) {
+    if ((draft && draft.revision !== job.revision) ||
+        (submitting?.path === path && submitting.item === form.dataset.item)) setFormDisabled(form, true);
+  }
   renderRecovery();
   if (moveFocus) {
     app.querySelector('h1').focus({preventScroll: true});
@@ -167,6 +182,7 @@ function feedback(message, error = false) {
 async function write(change, message = c.saved, onConflict) {
   if (saving || !store) return false;
   saving = true;
+  refreshChrome();
   feedback(c.saving);
   try {
     state = await store.update(change);
@@ -178,20 +194,31 @@ async function write(change, message = c.saved, onConflict) {
     return false;
   } finally {
     saving = false;
+    refreshChrome();
   }
 }
 
 function renderRecovery() {
-  const draft = conflictDraft;
-  const visible = draft?.job === app.dataset.job && draft?.stage === app.dataset.view;
-  const canRestore = visible && draft.loaded && draft.forms.length > 0 && !state.jobs[draft.job].acceptedAt;
-  recovery.hidden = !visible || (draft.loaded && !canRestore);
-  recovery.innerHTML = recovery.hidden ? '' : '<button type="button" data-loaded="' + String(draft.loaded) + '">' +
-    (draft.loaded ? c.restoreDraft : c.reloadRecord) + '</button>';
+  const {job, view, revision} = app.dataset;
+  const path = link(view, job);
+  const draft = drafts[path];
+  const stale = draft && draft.revision !== Number(revision);
+  const canRestore = stale && Object.keys(draft.forms).every(item => app.querySelector('form[data-item="' + item + '"]'));
+  const reload = conflict === path;
+  const button = (action, label) => '<button type="button" data-draft="' + action + '">' + label + '</button>';
+  const atRisk = draftAtRisk();
+  const warning = atRisk ? '<p role="status">' + c.draftStorage + '</p>' : '';
+  const draftMessage = stale ? (canRestore ? c.draftStale : c.draftLocked) : draft && !atRisk ? c.draftHeld : '';
+  const actions = (reload ? button('reload', c.reloadRecord) : canRestore ? button('restore', c.restoreDraft) : '') +
+    (draft ? button('discard', c.discardDraft) : '');
+  const markup = warning + (draftMessage ? '<p>' + draftMessage + '</p>' : '') +
+    (actions ? '<div class="draft-actions">' + actions + '</div>' : '');
+  recovery.hidden = !markup;
+  if (recovery.innerHTML !== markup) recovery.innerHTML = markup;
 }
 
 function collectDrafts() {
-  return [...app.querySelectorAll('form[data-item]')].flatMap(form => {
+  return Object.fromEntries([...app.querySelectorAll('form[data-item]')].flatMap(form => {
     const changed = [...form.elements].filter(control => {
       if (control instanceof HTMLInputElement) return control.value !== control.defaultValue;
       if (control instanceof HTMLSelectElement) {
@@ -200,32 +227,64 @@ function collectDrafts() {
       }
       return false;
     }).map(control => [control.name, control.value]);
-    return changed.length ? [[form.dataset.item, changed]] : [];
-  });
+    return changed.length ? [[form.dataset.item, Object.fromEntries(changed)]] : [];
+  }));
 }
 
 function fillDrafts(drafts) {
-  for (const [draftId, fields] of drafts) {
+  for (const [draftId, fields] of Object.entries(drafts)) {
     const form = app.querySelector('form[data-item="' + draftId + '"]');
-    for (const [name, value] of fields) if (form?.elements.namedItem(name)) form.elements.namedItem(name).value = value;
+    for (const [name, value] of Object.entries(fields)) if (form?.elements.namedItem(name)) form.elements.namedItem(name).value = value;
   }
 }
 
+function setFormDisabled(form, disabled) {
+  for (const element of form.elements) element.disabled = disabled;
+}
+
+function rememberVisibleDraft() {
+  const {job, view, revision} = app.dataset;
+  if (!DRAFT_STAGES.includes(view) || state.jobs[job].acceptedAt) return;
+  const path = link(view, job);
+  const base = Number(revision);
+  if (drafts[path] && drafts[path].revision !== base) return;
+  const forms = collectDrafts();
+  if (Object.keys(forms).length) drafts[path] = {revision: base, forms};
+  else delete drafts[path];
+  tabDrafts.persist();
+  renderRecovery();
+  refreshChrome();
+}
+
+app.addEventListener('input', event => {
+  if (event.target.closest('form[data-item]')) rememberVisibleDraft();
+});
+
 recovery.addEventListener('click', async event => {
-  if (!event.target.closest('button') || saving || !conflictDraft) return;
-  const draft = conflictDraft;
-  if (draft.loaded) {
-    fillDrafts(draft.forms);
-    conflictDraft = undefined;
-    feedback(c.draftReady);
-    renderRecovery();
+  const action = event.target.closest('button')?.dataset.draft;
+  if (!action || saving) return;
+  const path = link(app.dataset.view, app.dataset.job);
+  if (action === 'restore' || action === 'discard') {
+    if (action === 'restore') {
+      drafts[path].revision = Number(app.dataset.revision);
+      renderView();
+      rememberVisibleDraft();
+      feedback(c.draftReady);
+    } else {
+      delete drafts[path];
+      tabDrafts.persist();
+      renderView();
+      refreshChrome();
+      feedback(c.draftDiscarded);
+    }
     app.querySelector('h1')?.focus();
     return;
   }
   saving = true;
+  refreshChrome();
   try {
     state = await store.load();
-    draft.loaded = true;
+    conflict = undefined;
     feedback(c.loadedRecord);
     renderView();
     (recovery.querySelector('button') ?? app.querySelector('h1'))?.focus();
@@ -233,6 +292,7 @@ recovery.addEventListener('click', async event => {
     feedback(c.storageRead, true);
   } finally {
     saving = false;
+    refreshChrome();
   }
 });
 
@@ -251,24 +311,39 @@ app.addEventListener('submit', async event => {
   const {view: stage, job, revision} = app.dataset;
   const type = form.dataset.action;
   const item = form.dataset.item;
-  const button = form.querySelector('button');
-  button.disabled = true;
+  const path = link(stage, job);
+  if (type === 'accept' && draftStagesFor(job).length) {
+    feedback(c.draftBeforeHandover, true);
+    return;
+  }
+  if (item) rememberVisibleDraft();
+  submitting = {path, item};
+  setFormDisabled(form, true);
   const saved = await write(current => applyAction(current, {
     ...values, type, job, expectedRevision: Number(revision), checkId: item, issueId: item, at: new Date().toISOString(),
   }), c.saved, () => {
-    conflictDraft = {job, stage, loaded: false, forms: form.isConnected ? collectDrafts() : []};
+    conflict = path;
     renderRecovery();
   });
+  submitting = undefined;
   if (!saved) {
-    button.disabled = false;
-    if (form.isConnected) button.focus();
+    if (form.isConnected) {
+      setFormDisabled(form, false);
+      form.querySelector('button').focus();
+    } else renderView();
     return;
   }
   const unchangedView = form.isConnected && app.dataset.view === stage && app.dataset.job === job;
-  const drafts = unchangedView ? collectDrafts().filter(([draftId]) => draftId !== item) : [];
-  if (conflictDraft?.job === job) conflictDraft = undefined;
+  const draft = drafts[path];
+  if (draft) {
+    delete draft.forms[item];
+    if (Object.keys(draft.forms).length) draft.revision = state.jobs[job].revision;
+    else delete drafts[path];
+    tabDrafts.persist();
+  }
+  if (conflict === path) conflict = undefined;
   renderView();
-  fillDrafts(drafts);
+  refreshChrome();
   if (unchangedView) (app.querySelector('form[data-item="' + item + '"] button') ?? app.querySelector('h1')).focus();
 });
 
@@ -294,12 +369,18 @@ app.addEventListener('click', event => {
 });
 
 function refreshChrome() {
-  byId('network').textContent = navigator.onLine ? c.online : c.offline;
-  byId('network').dataset.online = String(navigator.onLine);
+  const online = String(navigator.onLine);
+  const network = byId('network');
+  if (network.dataset.online !== online) {
+    network.textContent = navigator.onLine ? c.online : c.offline;
+    network.dataset.online = online;
+  }
   byId('update').hidden = !registration?.waiting;
-  byId('update').disabled = saving;
-  byId('cache-state').textContent = registration?.waiting ? c.updateReady :
+  byId('update').disabled = saving || draftAtRisk();
+  const cacheState = byId('cache-state');
+  const cacheMessage = registration?.waiting ? c.updateReady :
     appVersion ? c.cacheReady + appVersion : offlineFailed ? c.cacheFailed : c.cacheWait;
+  if (cacheState.textContent !== cacheMessage) cacheState.textContent = cacheMessage;
 }
 
 function readCacheVersion() {
@@ -357,7 +438,7 @@ byId('install').textContent = c.install;
 byId('local-info').textContent = c.local;
 
 byId('update').addEventListener('click', () => {
-  if (!saving && registration?.waiting) {
+  if (!saving && !draftAtRisk() && registration?.waiting) {
     applyingUpdate = true;
     registration.waiting.postMessage('field-kit-activate');
   }
@@ -380,7 +461,12 @@ window.addEventListener('hashchange', () => {
   feedback('');
   renderView(true);
 });
-window.addEventListener('beforeunload', event => { if (saving) event.preventDefault(); });
+window.addEventListener('beforeunload', event => {
+  if (saving || draftAtRisk()) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});
 byId('language').addEventListener('click', event => {
   const anchor = event.target.closest('a');
   if (anchor) anchor.hash = location.hash;
@@ -399,9 +485,12 @@ settings.addEventListener('click', event => { if (event.target.closest('[data-cl
 settings.addEventListener('submit', async event => {
   event.preventDefault();
   if (await write(resetState, c.resetDone)) {
-    conflictDraft = undefined;
+    conflict = undefined;
+    for (const path of Object.keys(drafts)) delete drafts[path];
+    tabDrafts.persist();
     settings.close();
     renderView();
+    refreshChrome();
   } else {
     byId('reset-status').textContent = c.storage;
   }

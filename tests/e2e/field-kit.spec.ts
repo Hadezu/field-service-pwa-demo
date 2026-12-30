@@ -1,9 +1,8 @@
-import { once } from 'node:events';
-import { cp, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { chromium, expect, test, type Page } from '@playwright/test';
-import { createFieldKitServer } from '../../server.mjs';
 
 const sample = '/samples/field-kit/';
 const checkedOnDevice = 'Saved on this device';
@@ -18,20 +17,20 @@ test('real service worker reloads offline, commits five views and exports the ac
   page.on('pageerror', error => errors.push(error.message));
   await page.goto('/robots.txt');
   await page.evaluate(async () => {
-    await caches.open('field-kit:/samples/field-kit/:v0');
+    await caches.open('field-kit:/samples/field-kit/:v1');
     await caches.open('other-app-evidence');
   });
   const response = await page.goto(sample + '?lang=en');
   expect(response?.headers()['x-robots-tag']).toContain('noindex');
   expect(response?.headers()['x-frame-options']).toBe('DENY');
-  await expect(page.getByText('Offline ready · v1')).toBeVisible();
+  await expect(page.getByText('Offline ready · v2')).toBeVisible();
   await expect(page.getByRole('heading', {name: 'Field jobs'})).toBeVisible();
   expect(await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).map(registration => registration.scope)))
     .toEqual([baseURL + sample]);
   expect(await page.evaluate(async () => (await caches.keys()).sort())).toEqual([
-    'field-kit:/samples/field-kit/:v1', 'other-app-evidence',
+    'field-kit:/samples/field-kit/:v2', 'other-app-evidence',
   ]);
-  const keys = await page.evaluate(async () => (await (await caches.open('field-kit:/samples/field-kit/:v1')).keys()).map(request => request.url));
+  const keys = await page.evaluate(async () => (await (await caches.open('field-kit:/samples/field-kit/:v2')).keys()).map(request => request.url));
   expect(keys).toHaveLength(9);
   expect(keys.every(key => key.startsWith(baseURL + sample))).toBe(true);
 
@@ -156,7 +155,7 @@ test('Polish 320 and 390 widths expose five keyboard-operated views and a scoped
   await page.getByRole('button', {name: 'Zresetuj demo'}).click();
   await expect(page.getByText('Zresetowano zapisy demo.')).toBeVisible();
   await expect(initialCheck.getByLabel('Status')).toHaveValue('');
-  await expect(page.getByText('Gotowe offline · v1')).toBeVisible();
+  await expect(page.getByText('Gotowe offline · v2')).toBeVisible();
 });
 
 test('skip-to-content keeps the visible job bound to its write', async ({page}) => {
@@ -177,6 +176,100 @@ test('skip-to-content keeps the visible job bound to its write', async ({page}) 
   await expect(page.locator('.check-card').first().getByLabel('Observation')).toHaveValue('Only the room monitor');
 });
 
+test('one tab keeps an unfinished observation through offline navigation, reload and language switching', async ({page, context}, testInfo) => {
+  const observation = 'Draft: inspect the replacement seal after the break';
+  await page.setViewportSize({width: 390, height: 844});
+  await page.goto(sample + '?lang=en#checks/FK-101');
+  await expect(page.getByText(/^Offline ready/)).toBeVisible();
+  await context.setOffline(true);
+  const seal = page.locator('.check-card').first();
+  await seal.getByLabel('Status').selectOption('fail');
+  await seal.getByLabel('Observation').fill(observation);
+  await page.getByRole('link', {name: 'Issues', exact: true}).click();
+  await expect(page.getByText('No issues recorded for this job.')).toBeVisible();
+  await page.getByRole('link', {name: 'Checks', exact: true}).click();
+  await expect(seal.getByLabel('Observation')).toHaveValue(observation, {timeout: 2000});
+  expect((await page.reload())?.fromServiceWorker()).toBe(true);
+  await expect(seal.getByLabel('Observation')).toHaveValue(observation);
+  const label = page.locator('.check-card').nth(1);
+  await label.getByLabel('Status').selectOption('pass');
+  await label.getByRole('button', {name: 'Save check'}).click();
+  await expect(label.locator('.check-result')).toHaveText('Pass');
+  await expect(seal.getByLabel('Observation')).toHaveValue(observation);
+  await page.getByRole('link', {name: 'PL', exact: true}).click();
+  await expect(seal.getByLabel('Obserwacja')).toHaveValue(observation);
+  await expect(seal.getByLabel('Status')).toHaveValue('fail');
+  await assertWidth(page, 390);
+  await page.screenshot({path: testInfo.outputPath('draft-polish-mobile.png'), fullPage: true});
+
+  await page.getByRole('link', {name: 'Zadania', exact: true}).click();
+  await page.getByRole('link', {name: /Serwis monitora pokojowego/}).click();
+  await page.getByRole('link', {name: 'Kontrole', exact: true}).click();
+  await expect(seal.getByLabel('Obserwacja')).toHaveValue('');
+  const other = await context.newPage();
+  await other.goto(sample + '?lang=en#checks/FK-101');
+  await expect(other.locator('.check-card').first().getByLabel('Observation')).toHaveValue('');
+  await other.close();
+
+  await page.goto(sample + '?lang=pl#checks/FK-101');
+  await page.getByRole('button', {name: 'Odrzuć szkic'}).click();
+  await expect(seal.getByLabel('Obserwacja')).toHaveValue('');
+  await page.reload();
+  await expect(seal.getByLabel('Obserwacja')).toHaveValue('');
+});
+
+test('a pending issue edit stays a draft and blocks an otherwise available handover', async ({page}, testInfo) => {
+  await page.goto(sample + '?lang=en#checks/FK-101');
+  for (const [index, card] of (await page.locator('.check-card').all()).entries()) {
+    await card.getByLabel('Status').selectOption(index === 0 ? 'fail' : 'pass');
+    if (index === 0) await card.getByLabel('Observation').fill('Synthetic seal discrepancy');
+    await card.getByRole('button', {name: 'Save check'}).click();
+    await expect(card.locator('.check-result')).toHaveText(index === 0 ? 'Fail' : 'Pass');
+  }
+  await page.getByRole('link', {name: 'Issues', exact: true}).click();
+  const issue = page.locator('.issue-card');
+  await issue.getByLabel('Status').selectOption('resolved');
+  await issue.getByRole('button', {name: 'Save issue'}).click();
+  await expect(issue).toContainText('Resolved · Normal');
+  await issue.getByLabel('Severity').selectOption('high');
+
+  await page.getByRole('link', {name: 'Handover', exact: true}).click();
+  await expect(page.getByText('Resolved · Normal')).toBeVisible();
+  await expect(page.getByRole('button', {name: 'Accept work'})).toBeDisabled({timeout: 2000});
+  await page.screenshot({path: testInfo.outputPath('draft-handover-blocked.png'), fullPage: true});
+  await page.getByRole('link', {name: 'Review issue drafts'}).click();
+  await expect(issue.getByLabel('Severity')).toHaveValue('high');
+  await issue.getByRole('button', {name: 'Save issue'}).click();
+  await expect(issue).toContainText('Resolved · High');
+  await page.getByRole('link', {name: 'Handover', exact: true}).click();
+  await page.getByRole('button', {name: 'Accept work'}).click();
+  await expect(page.getByRole('button', {name: 'Export JSON'})).toBeVisible();
+});
+
+test('unavailable tab storage warns the technician and keeps drafts while navigating in the app', async ({page}) => {
+  await page.addInitScript(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if (this === window.sessionStorage) throw new DOMException('Test quota reached', 'QuotaExceededError');
+      setItem.call(this, key, value);
+    };
+  });
+  await page.goto(sample + '?lang=en#checks/FK-101');
+  const check = page.locator('.check-card').first();
+  await check.getByLabel('Status').selectOption('pass');
+  await check.getByLabel('Observation').fill('Held until saved');
+  const warning = page.getByText('This tab cannot store drafts.', {exact: false});
+  await expect(warning).toBeVisible();
+  await page.getByRole('link', {name: 'Issues', exact: true}).click();
+  await expect(warning).toBeVisible();
+  await page.getByRole('link', {name: 'Checks', exact: true}).click();
+  await expect(check.getByLabel('Observation')).toHaveValue('Held until saved');
+  await check.getByRole('button', {name: 'Save check'}).click();
+  await expect(warning).toBeHidden();
+  await page.reload();
+  await expect(check.getByLabel('Observation')).toHaveValue('Held until saved');
+});
+
 test('stale tab stops at a conflict and can recover a synthetic draft after reading the latest job', async ({page, context}) => {
   const path = sample + '?lang=en#checks/FK-101';
   const other = await context.newPage();
@@ -192,12 +285,36 @@ test('stale tab stops at a conflict and can recover a synthetic draft after read
   await second.getByRole('button', {name: 'Save check'}).click();
   await expect(other.getByText('This job changed in another tab.', {exact: false})).toBeVisible();
   await expect(second.getByLabel('Observation')).toHaveValue('Different observation in tab B');
-  await other.getByRole('button', {name: 'Load latest record'}).click();
+  await other.reload();
   await expect(second.getByLabel('Observation')).toHaveValue('Defect observed in tab A');
   await other.getByRole('button', {name: 'Restore draft'}).click();
   await expect(second.getByLabel('Observation')).toHaveValue('Different observation in tab B');
   await page.reload();
   await expect(first.getByLabel('Observation')).toHaveValue('Defect observed in tab A');
+});
+
+test('a different tab’s acceptance leaves its finished record read-only when a draft exists', async ({page, context}) => {
+  const path = sample + '?lang=en#checks/FK-101';
+  await page.goto(path);
+  for (const card of await page.locator('.check-card').all()) {
+    await card.getByLabel('Status').selectOption('pass');
+    await card.getByRole('button', {name: 'Save check'}).click();
+    await expect(card.locator('.check-result')).toHaveText('Pass');
+  }
+  const other = await context.newPage();
+  await other.goto(path);
+  await other.locator('.check-card').first().getByLabel('Observation').fill('Uncommitted in a different tab');
+  await page.getByRole('link', {name: 'Handover', exact: true}).click();
+  await page.getByRole('button', {name: 'Accept work'}).click();
+  await expect(page.getByRole('button', {name: 'Export JSON'})).toBeVisible();
+  await other.reload();
+  await expect(other.getByText('The record is read-only.', {exact: false})).toBeVisible();
+  await expect(other.getByLabel('Observation')).toHaveCount(0);
+  await expect(other.getByRole('button', {name: 'Restore draft'})).toHaveCount(0);
+  await other.getByRole('button', {name: 'Discard draft'}).click();
+  await other.getByRole('link', {name: 'Handover', exact: true}).click();
+  await expect(other.getByRole('button', {name: 'Export JSON'})).toBeVisible();
+  await expect(other.getByText('Uncommitted in a different tab')).toHaveCount(0);
 });
 
 test('stale handover cannot be accepted after another tab records a failed check', async ({page, context}) => {
@@ -291,76 +408,83 @@ test('stored null and undefined remain corrupt values instead of fresh jobs', as
 
 test('a missing offline app asset is repaired online before readiness is shown', async ({page, context, baseURL}) => {
   await page.goto(sample + '?lang=en');
-  await expect(page.getByText('Offline ready · v1')).toBeVisible();
+  await expect(page.getByText('Offline ready · v2')).toBeVisible();
   const key = baseURL + sample + 'app.js';
-  expect(await page.evaluate(async key => (await caches.open('field-kit:/samples/field-kit/:v1')).delete(key), key)).toBe(true);
+  expect(await page.evaluate(async key => (await caches.open('field-kit:/samples/field-kit/:v2')).delete(key), key)).toBe(true);
   await page.reload();
-  await expect(page.getByText('Offline ready · v1')).toBeVisible();
-  expect(await page.evaluate(async key => Boolean(await (await caches.open('field-kit:/samples/field-kit/:v1')).match(key)), key)).toBe(true);
+  await expect(page.getByText('Offline ready · v2')).toBeVisible();
+  expect(await page.evaluate(async key => Boolean(await (await caches.open('field-kit:/samples/field-kit/:v2')).match(key)), key)).toBe(true);
   await context.setOffline(true);
   await page.reload();
   await expect(page.getByRole('heading', {name: 'Field jobs'})).toBeVisible();
-  await page.evaluate(async key => (await caches.open('field-kit:/samples/field-kit/:v1')).delete(key), key);
+  await page.evaluate(async key => (await caches.open('field-kit:/samples/field-kit/:v2')).delete(key), key);
   const missing = await page.reload();
   expect(missing?.status()).toBe(503);
   await expect(page.getByText('offline files are incomplete', {exact: false})).toBeVisible();
 });
 
-test('standalone app installs a waiting update and preserves IndexedDB through a browser restart', async ({}, testInfo) => {
+test('standalone app installs a waiting update and preserves IndexedDB through a browser restart', async () => {
+  const contentTypes = new Map([
+    ['index.html', 'text/html'], ['app.js', 'text/javascript'], ['copy.js', 'text/javascript'],
+    ['model.js', 'text/javascript'], ['storage.js', 'text/javascript'], ['sw.js', 'text/javascript'],
+    ['field-kit.css', 'text/css'], ['manifest.webmanifest', 'application/manifest+json'],
+    ['icon-192.png', 'image/png'], ['icon-512.png', 'image/png'],
+  ]);
   const fixture = new URL('../../public/samples/field-kit/', import.meta.url);
-  const assetCopy = testInfo.outputPath('assets');
-  await cp(fixture, assetCopy, {recursive: true});
-  const workerPath = join(assetCopy, 'sw.js');
-  const initialWorker = await readFile(workerPath, 'utf8');
-  const initialVersion = initialWorker.match(/const VERSION = '(\d+)';/)?.[1];
-  if (!initialVersion) throw new Error('Field Kit service worker requires a numeric cache version');
-  const nextVersion = String(Number(initialVersion) + 1);
-  const local = await createFieldKitServer(assetCopy);
-  // Chromium nests the IndexedDB and service worker directories under the profile path.
+  let version = '2';
+  const local = createServer(async (request, response) => {
+    const url = new URL(request.url!, 'http://localhost');
+    const filename = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+    const type = contentTypes.get(filename);
+    if (!type) { response.writeHead(404).end(); return; }
+    const bytes = await readFile(new URL(filename, fixture));
+    response.writeHead(200, {'Content-Type': type, 'Cache-Control': 'no-cache'});
+    response.end(filename === 'sw.js' ? bytes.toString().replace(/const VERSION = '\d+';/, "const VERSION = '" + version + "';") : bytes);
+  });
   const temp = await realpath(tmpdir());
-  const profile = await realpath(await mkdtemp(join(temp, 'field-kit-profile-')));
+  const profile = await mkdtemp(join(temp, 'field-kit-profile-'));
   let context: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
   try {
-    local.listen(0, '127.0.0.1');
-    await once(local, 'listening');
+    await new Promise<void>((resolve, reject) => {
+      local.on('error', reject);
+      local.listen(0, '127.0.0.1', resolve);
+    });
     const address = local.address();
     if (!address || typeof address === 'string') throw new Error('Loopback test server unavailable');
-    const entry = 'http://127.0.0.1:' + address.port + sample + '?lang=en#checks/FK-101';
+    const entry = 'http://127.0.0.1:' + address.port + '/?lang=en#checks/FK-101';
     context = await chromium.launchPersistentContext(profile, {headless: true});
     let page = context.pages()[0];
     await page.goto(entry);
-    await expect(page.getByText('Offline ready · v' + initialVersion)).toBeVisible();
+    await expect(page.getByText('Offline ready · v2')).toBeVisible();
     await context.setOffline(true);
     const check = page.locator('.check-card').first();
     await check.getByLabel('Status').selectOption('pass');
     await check.getByLabel('Observation').fill('Persistent profile sample');
     await check.getByRole('button', {name: 'Save check'}).click();
     await expect(page.getByText(checkedOnDevice)).toBeVisible();
+    await check.getByLabel('Observation').fill('Draft held through update');
 
     await context.setOffline(false);
-    await writeFile(workerPath, initialWorker.replace("const VERSION = '" + initialVersion + "';", "const VERSION = '" + nextVersion + "';"));
+    version = '3';
     await page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.update());
     await expect(page.getByRole('button', {name: 'Apply update'})).toBeVisible();
     await page.getByRole('button', {name: 'Apply update'}).click();
-    await expect(page.getByText('Offline ready · v' + nextVersion)).toBeVisible();
-    expect(await page.evaluate(() => caches.keys())).toEqual(['field-kit:' + sample + ':v' + nextVersion]);
+    await expect(page.getByText('Offline ready · v3')).toBeVisible();
+    await expect(check.getByLabel('Observation')).toHaveValue('Draft held through update');
+    expect(await page.evaluate(() => caches.keys())).toEqual(['field-kit:/:v3']);
     await context.close();
-    context = undefined;
     context = await chromium.launchPersistentContext(profile, {headless: true, offline: true});
-    page = context.pages()[0];
+    page = await context.newPage();
     const response = await page.goto(entry);
     expect(response?.fromServiceWorker()).toBe(true);
     await expect(page.getByText('Offline', {exact: true})).toBeVisible();
     await expect(page.locator('.check-card').first().getByLabel('Observation')).toHaveValue('Persistent profile sample');
   } finally {
-    try {
-      await context?.close();
-    } finally {
-      if (local.listening) await new Promise<void>(resolve => local.close(() => resolve()));
-      const currentPath = await realpath(profile);
-      if (currentPath === profile && dirname(currentPath) === temp) {
-        await rm(currentPath, {recursive: true, maxRetries: 3});
-      }
+    await context?.close();
+    await new Promise<void>(resolve => local.close(() => resolve()));
+    const resolved = await realpath(profile);
+    if (dirname(resolved) === temp && basename(resolved).startsWith('field-kit-profile-')) {
+      await rm(resolved, {recursive: true, force: true, maxRetries: 3});
     }
   }
 });
